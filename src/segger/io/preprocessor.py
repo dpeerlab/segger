@@ -158,6 +158,9 @@ class ISTPreprocessor(ABC):
     transcript and boundary GeoDataFrames for the given platform.
     """
 
+    # whether segmentation streams transcripts (`low_memory`) unless told otherwise
+    low_memory_default: bool = False
+
     def __init__(
         self,
         data_dir: Path,
@@ -866,6 +869,7 @@ class AteraPreprocessor(XeniumPreprocessor):
 
     tx_fields = AteraTranscriptFields()
     bd_fields = AteraBoundaryFields()
+    low_memory_default = True  # Atera panels are too large to hold in memory
 
     @classmethod
     def _validate_directory(

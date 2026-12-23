@@ -160,11 +160,12 @@ class ISTDataModule(LightningDataModule):
         `prediction_graph_mode="cell"`, so the file defines the prediction
         polygons, one per training cell. Without `transcripts`,
         `platform="standard"` is needed for standard-format directories.
-    low_memory : bool, default=False
+    low_memory : bool or None, default=None
         Stream transcripts instead of loading them: counts and node columns
         are computed with polars' streaming engine, and the tile store is
         written to `scratch_directory` (zarr) and read tile by tile. For
-        datasets too large for memory; adaptive tiling only.
+        datasets too large for memory; adaptive tiling only. None uses the
+        platform's default (on for Atera, off otherwise).
     scratch_directory : Path or None, default=None
         Directory for the on-disk tile store and other intermediates of
         `low_memory` mode (required with it).
@@ -201,7 +202,7 @@ class ISTDataModule(LightningDataModule):
     debug_dir: Path | None = None
     transcripts: "pl.DataFrame | pd.DataFrame | str | Path | None" = None
     boundaries: "gpd.GeoDataFrame | str | Path | None" = None
-    low_memory: bool = False
+    low_memory: bool | None = None
     scratch_directory: Path | None = None
     
     def __post_init__(self):
@@ -236,14 +237,6 @@ class ISTDataModule(LightningDataModule):
             raise ValueError(
                 "`input_directory` is required unless `platform` is 'standard' (or the inputs are in memory)."
             )
-        if self.low_memory:
-            if self.scratch_directory is None:
-                raise ValueError("`low_memory` needs a `scratch_directory` for the on-disk tile store.")
-            if self.tiling_mode != "adaptive":
-                raise ValueError("`low_memory` supports only `tiling_mode='adaptive'`.")
-            self.scratch_directory = Path(self.scratch_directory)
-            self.scratch_directory.mkdir(parents=True, exist_ok=True)
-
         # setup logging
         self.logger = logging.getLogger(__name__)
         if self.debug_dir is not None:
@@ -300,6 +293,16 @@ class ISTDataModule(LightningDataModule):
                 transcript_field_overrides=tx_overrides,
                 boundary_field_overrides=bd_overrides,
             )
+        if self.low_memory is None:
+            self.low_memory = pp.low_memory_default
+        if self.low_memory:
+            if self.scratch_directory is None:
+                raise ValueError("`low_memory` needs a `scratch_directory` for the on-disk tile store.")
+            if self.tiling_mode != "adaptive":
+                raise ValueError("`low_memory` supports only `tiling_mode='adaptive'`.")
+            self.scratch_directory = Path(self.scratch_directory)
+            self.scratch_directory.mkdir(parents=True, exist_ok=True)
+
         bd = pp.boundaries
         if self.low_memory:
             # never loaded: every use of `tx` below streams from the input files

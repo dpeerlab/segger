@@ -350,12 +350,13 @@ def segment(
         group=group_loss,
     )] = registry.get_default("sg_weight_end"),
 
-    low_memory: Annotated[bool, Parameter(
+    low_memory: Annotated[bool | None, Parameter(
         help="Stream transcripts instead of loading them: the tile store and predictions "
              "go to the scratch directory on disk. For datasets too large for memory; "
-             "output rows are then in tile order rather than sorted by row index.",
+             "output rows are then in tile order rather than sorted by row index. "
+             "Defaults to on for Atera, off for other platforms.",
         group=group_io,
-    )] = False,
+    )] = None,
 
     scratch_directory: Annotated[Path | None, Parameter(
         help="Directory for --low-memory intermediates (tile store, predictions); "
@@ -402,7 +403,8 @@ def segment(
             json.dump(params, f, indent=2, default=str)
         logger.info(f"Saved run params to {debug_dir / 'params.json'}")
 
-    if low_memory and scratch_directory is None:
+    # only created if low-memory mode ends up on (it can be the platform default)
+    if scratch_directory is None:
         scratch_directory = Path(output_directory) / "scratch"
 
     # Remove SLURM environment autodetect
@@ -442,6 +444,8 @@ def segment(
         scratch_directory=scratch_directory,
     )
     
+    low_memory = datamodule.low_memory  # resolved from the platform when not given
+
     # Setup Lightning Model
     logger.debug("Setting up LitISTEncoder model")
     from ..models import LitISTEncoder
