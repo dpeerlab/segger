@@ -1,6 +1,6 @@
 [project]
 name = "segger"
-version = "1.0.0"
+version = "1.1.0"
 description = "Segmentation of spatial transcriptomics data"
 authors = [
     {name = "Elyas Heidari", email = "elyas.heidari@dkfz-heidelberg.de"},
@@ -30,7 +30,7 @@ dependencies = [
     "numpy",
     "opencv-python",
     "pandas",
-    "polars[rt64]",  # 64-bit row indices: >4.29B transcripts (e.g. Atera WTA)
+    "polars",
     "pyarrow",
     "scanpy>=1.13",
     "scipy",

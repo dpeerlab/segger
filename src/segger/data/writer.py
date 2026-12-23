@@ -37,13 +37,13 @@ class ISTSegmentationWriter(BasePredictionWriter):
             self,
             output_directory: Path,
             debug: bool = False,
-            low_memory: bool = False,
+            low_memory: bool | None = None,  # None = off; matches ISTDataModule's CLI default
             scratch_directory: Path | None = None,
         ):
         # "write" callback at the end of prediction epoch (or per batch, low-memory)
         super().__init__(write_interval="batch" if low_memory else "epoch")
         self.output_directory = Path(output_directory)
-        self.low_memory = low_memory
+        self.low_memory = bool(low_memory)
         if low_memory:
             if scratch_directory is None:
                 raise ValueError("`low_memory` needs a `scratch_directory` for predictions.")
