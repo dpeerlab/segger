@@ -69,14 +69,16 @@ class TileStore:
         self,
         nt: str,
         tiles: list[int],
+        columns: list[str] | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Row ids and columns of the nodes in `tiles`.
+        """Row ids and columns (all if None) of the nodes in `tiles`.
 
         `tiles` ascend, so the ids ascend too: a node's position in `ids` is
         its local index, and `searchsorted` maps global to local ids.
         """
         ids = torch.cat([torch.arange(*self.span(nt, t)) for t in tiles])
-        return ids, {k: v[ids] for k, v in self.nodes[nt].items()}
+        cols = self.nodes[nt] if columns is None else {k: self.nodes[nt][k] for k in columns}
+        return ids, {k: v[ids] for k, v in cols.items()}
 
 
 class DiskTileStore(TileStore):
@@ -123,21 +125,23 @@ class DiskTileStore(TileStore):
             self._handles[f] = pq.ParquetFile(self._files[f])
         return self._handles[f]
 
-    def _read_rows(self, start: int, end: int) -> pa.Table:
-        """Rows `[start, end)`, from the row groups that hold them."""
+    def _read_rows(self, start: int, end: int, fields: list[str]) -> pa.Table:
+        """Rows `[start, end)` of `fields`, from the row groups that hold them."""
         g0 = int(np.searchsorted(self._group_start, start, 'right')) - 1
         g1 = int(np.searchsorted(self._group_start, end, 'left'))
         by_file = {}
         for f, g, _ in self._groups[g0:g1]:
             by_file.setdefault(f, []).append(g)
         table = pa.concat_tables(
-            self._handle(f).read_row_groups(gs) for f, gs in by_file.items()
+            self._handle(f).read_row_groups(gs, columns=fields) for f, gs in by_file.items()
         )
         return table.slice(start - int(self._group_start[g0]), end - start)
 
-    def read(self, nt, tiles):
+    def read(self, nt, tiles, columns=None):
         if nt != 'tx':
-            return super().read(nt, tiles)
+            return super().read(nt, tiles, columns)
+        columns = list(_TX_FIELDS) if columns is None else columns
+        fields = [f for c in columns for f in _TX_FIELDS[c]]
         spans = [self.span(nt, t) for t in tiles]
         ids = torch.cat([torch.arange(s, e) for s, e in spans])
         # neighboring tiles are often adjacent in tile order: one read per run
@@ -148,10 +152,10 @@ class DiskTileStore(TileStore):
             else:
                 runs.append([s, e])
         table = pa.concat_tables(
-            [self._schema.empty_table()]
-            + [self._read_rows(s, e) for s, e in runs if e > s]
+            [self._schema.empty_table().select(fields)]
+            + [self._read_rows(s, e, fields).select(fields) for s, e in runs if e > s]
         )
-        return ids, arrow_transcript_tensors(table)
+        return ids, arrow_transcript_tensors(table, columns)
 
 
 _SIGNED = {np.dtype(u): np.dtype(i) for u, i in [
@@ -159,22 +163,33 @@ _SIGNED = {np.dtype(u): np.dtype(i) for u, i in [
 ]}
 
 
-def arrow_transcript_tensors(table: pa.Table) -> dict[str, torch.Tensor]:
-    """`transcript_tensors` of a pyarrow table, without polars."""
-    f = TrainingTranscriptFields()
+_f = TrainingTranscriptFields()
+# store columns behind each transcript tensor
+_TX_FIELDS = {
+    'x': [_f.gene_encoding],
+    'cluster': [_f.gene_cluster],
+    'index': [_f.row_index],
+    'pos': [_f.x, _f.y],
+    'bd_idx': [_f.cell_encoding],
+}
 
-    def col(name, array=None):
-        values = (table[name] if array is None else array).to_numpy()
+
+def arrow_transcript_tensors(table: pa.Table, columns: list[str]) -> dict[str, torch.Tensor]:
+    """`transcript_tensors` (those in `columns`) of a pyarrow table, without polars."""
+
+    def col(array):
+        values = array.to_numpy()
         # widen unsigned ints as polars' `to_torch` does (copies: arrow is read-only)
         return torch.from_numpy(values.astype(_SIGNED.get(values.dtype, values.dtype)))
 
-    return {
-        'x': col(f.gene_encoding),
-        'cluster': col(f.gene_cluster),
-        'index': col(f.row_index),
-        'pos': torch.stack([col(f.x), col(f.y)], dim=1),
-        'bd_idx': col(f.cell_encoding, pc.fill_null(pc.cast(table[f.cell_encoding], pa.int32()), -1)),
-    }
+    out = {}
+    for name in columns:
+        arrays = [table[f] for f in _TX_FIELDS[name]]
+        if name == 'bd_idx':
+            arrays = [pc.fill_null(pc.cast(arrays[0], pa.int32()), -1)]
+        tensors = [col(a) for a in arrays]
+        out[name] = torch.stack(tensors, dim=1) if name == 'pos' else tensors[0]
+    return out
 
 
 def build_disk_store(
