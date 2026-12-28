@@ -194,18 +194,29 @@ class TilePredictDataset(Dataset):
         # tx-tx edges and one reference edge per transcript, plus ~one
         # candidate edge per transcript of the tile itself (not its margin)
         own = store.sizes('tx')
-        margin_tx = torch.tensor([self._count_margin_tx(i) for i in range(store.n_tiles)])
+        margin_tx = self._count_margin_tx()
         self.edge_bounds = (own * (max_k + 2) + margin_tx * (max_k + 1)).tolist()
 
-    def _count_margin_tx(self, idx: int) -> int:
-        """Transcripts of the neighboring tiles inside tile `idx`'s margin."""
-        others = [t for t in query_ptr(self.neighbors, idx).sort().values.tolist() if t != idx]
-        if not others:
-            return 0
-        _, cols = self.store.read('tx', others, columns=['pos'])
-        pos = cols['pos']
-        lo, hi = self.outer[idx, :2], self.outer[idx, 2:]
-        return int(((pos >= lo) & (pos < hi)).all(dim=1).sum())
+    def _count_margin_tx(self, block: int = 64) -> torch.Tensor:
+        """Transcripts of other tiles inside each tile's margin.
+
+        One pass over the store: each tile's transcripts are added to the
+        counts of the neighbors whose margin they fall in (being neighbors is
+        mutual). `block` consecutive tiles are read at once, as they are
+        contiguous in the store.
+        """
+        n = self.store.n_tiles
+        counts = torch.zeros(n, dtype=torch.long)
+        for start in range(0, n, block):
+            tiles = list(range(start, min(start + block, n)))
+            _, cols = self.store.read('tx', tiles, columns=['pos'])
+            sizes = [e - s for s, e in (self.store.span('tx', t) for t in tiles)]
+            for t, pos in zip(tiles, cols['pos'].split(sizes)):
+                nb = query_ptr(self.neighbors, t)
+                nb = nb[nb != t]
+                lo, hi = self.outer[nb, None, :2], self.outer[nb, None, 2:]
+                counts[nb] += ((pos >= lo) & (pos < hi)).all(dim=2).sum(dim=1)
+        return counts
 
     def __len__(self) -> int:
         """Number of tiles in the dataset."""
