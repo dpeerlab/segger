@@ -4,6 +4,7 @@ from pathlib import Path
 import logging
 import os
 import shutil
+import threading
 
 import numpy as np
 import polars as pl
@@ -89,7 +90,7 @@ class DiskTileStore(TileStore):
     tile order, so a tile is a contiguous slice read on demand; 'bd' (one
     row per cell) stays in memory. Reads use pyarrow, not polars: polars'
     thread pool deadlocks in dataloader workers forked after the parent used
-    it. Each process opens the files itself, on first read.
+    it. Each process and thread opens the files itself, on first read.
     """
 
     def __init__(
@@ -116,14 +117,16 @@ class DiskTileStore(TileStore):
         ]
         self._group_start = np.cumsum([0] + [n for *_, n in self._groups])
         self._schema = pq.read_schema(self._files[0])
-        self._handles, self._pid = None, None
+        self._local = threading.local()
 
     def _handle(self, f: int) -> pq.ParquetFile:
-        if self._pid != os.getpid():
-            self._handles, self._pid = {}, os.getpid()
-        if f not in self._handles:
-            self._handles[f] = pq.ParquetFile(self._files[f])
-        return self._handles[f]
+        """File `f`, opened once per process and thread: readers segfault if shared."""
+        local = self._local
+        if getattr(local, 'pid', None) != os.getpid():
+            local.handles, local.pid = {}, os.getpid()
+        if f not in local.handles:
+            local.handles[f] = pq.ParquetFile(self._files[f])
+        return local.handles[f]
 
     def _read_rows(self, start: int, end: int, fields: list[str]) -> pa.Table:
         """Rows `[start, end)` of `fields`, from the row groups that hold them."""
