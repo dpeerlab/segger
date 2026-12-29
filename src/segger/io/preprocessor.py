@@ -158,6 +158,9 @@ class ISTPreprocessor(ABC):
     transcript and boundary GeoDataFrames for the given platform.
     """
 
+    # whether segmentation streams transcripts (`low_memory`) unless told otherwise
+    low_memory_default: bool = False
+
     def __init__(
         self,
         data_dir: Path,
@@ -217,13 +220,18 @@ class ISTPreprocessor(ABC):
         """
         ...
 
-    @property
     @abstractmethod
-    def transcripts(self) -> pl.DataFrame:
+    def scan_transcripts(self) -> pl.LazyFrame:
         """
-        Construct, standardize, and return transcripts as a Polars DataFrame.
+        Lazily construct and standardize transcripts (nothing is read until
+        collected; the low-memory pipeline streams this).
         """
         ...
+
+    @cached_property
+    def transcripts(self) -> pl.DataFrame:
+        """Standardized transcripts as a Polars DataFrame."""
+        return self.scan_transcripts().collect()
 
     @property
     @abstractmethod
@@ -482,8 +490,7 @@ class CosMXPreprocessor(ISTPreprocessor):
             return pl.scan_parquet(path, parallel="row_groups")
         raise ValueError(f"Unsupported CosMx transcript file format: {path}")
 
-    @cached_property
-    def transcripts(self) -> pl.DataFrame:
+    def scan_transcripts(self) -> pl.LazyFrame:
 
         raw = self.tx_fields
         std = StandardTranscriptFields()
@@ -581,7 +588,6 @@ class CosMXPreprocessor(ISTPreprocessor):
             lf
             .rename(rename_map)
             .select(select_cols)
-            .collect()
         )
 
     @cached_property
@@ -722,8 +728,7 @@ class XeniumPreprocessor(ISTPreprocessor):
     def _scan_transcripts(self) -> pl.LazyFrame:
         return pl.scan_parquet(self.data_dir / self.tx_fields.filename, parallel='row_groups')
 
-    @cached_property
-    def transcripts(self) -> pl.DataFrame:
+    def scan_transcripts(self) -> pl.LazyFrame:
 
         # Field names
         raw = self.tx_fields
@@ -768,7 +773,6 @@ class XeniumPreprocessor(ISTPreprocessor):
             # Subset to necessary fields 
             .select([std.row_index, std.x, std.y, std.feature, std.cell_id, 
                      std.compartment])
-            .collect()
         )
 
     def _get_boundaries(
@@ -865,6 +869,7 @@ class AteraPreprocessor(XeniumPreprocessor):
 
     tx_fields = AteraTranscriptFields()
     bd_fields = AteraBoundaryFields()
+    low_memory_default = True  # Atera panels are too large to hold in memory
 
     @classmethod
     def _validate_directory(
@@ -1131,8 +1136,7 @@ class MerscopePreprocessor(ISTPreprocessor):
     def _clean_id_expr(column_name: str) -> pl.Expr:
         return _clean_assignment_expr(column_name)
 
-    @cached_property
-    def transcripts(self) -> pl.DataFrame:
+    def scan_transcripts(self) -> pl.LazyFrame:
         raw = self.tx_fields
         std = StandardTranscriptFields()
 
@@ -1198,7 +1202,7 @@ class MerscopePreprocessor(ISTPreprocessor):
         ]
 
         lf = lf.with_row_index(name=std.row_index)
-        return lf.select(select_exprs).collect()
+        return lf.select(select_exprs)
 
     @staticmethod
     def _empty_boundaries() -> gpd.GeoDataFrame:
@@ -1376,8 +1380,7 @@ class StandardPreprocessor(ISTPreprocessor):
             bd_path.name,
         )
 
-    @cached_property
-    def transcripts(self) -> pl.DataFrame:
+    def scan_transcripts(self) -> pl.LazyFrame:
         raw = self.tx_fields
         std = StandardTranscriptFields()
 
@@ -1416,7 +1419,6 @@ class StandardPreprocessor(ISTPreprocessor):
             .rename({raw.x: std.x, raw.y: std.y, raw.feature: std.feature})
             .select([std.row_index, std.x, std.y, std.feature, std.cell_id,
                      std.compartment])
-            .collect()
         )
 
     @cached_property

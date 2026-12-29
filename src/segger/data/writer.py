@@ -6,7 +6,7 @@ from skimage.filters import threshold_yen
 from .utils.threshold import threshold_li_custom
 from lightning.pytorch import Trainer, LightningModule
 from torch_geometric.data import HeteroData
-from typing import Sequence, Any
+from typing import Any, Iterable, Sequence
 from pathlib import Path
 import polars as pl
 import torch
@@ -23,15 +23,32 @@ class ISTSegmentationWriter(BasePredictionWriter):
     ----------
     output_directory : Path
         Path to write outputs.
+
+    With `low_memory`, predictions are written to `scratch_directory` batch
+    by batch and the segmentation is streamed from there, instead of keeping
+    all predictions in memory (use `trainer.predict(...,
+    return_predictions=False)`). Rows are then in prediction (tile) order,
+    not sorted by row index.
     """
+    FLUSH_ROWS = 20_000_000
+    THRESHOLD_BATCH_ROWS = 250_000_000  # ~1.5 GB of (gene, similarity) per batch
+
     def __init__(
             self,
             output_directory: Path,
-            debug: bool = False
+            debug: bool = False,
+            low_memory: bool | None = None,  # None = off; matches ISTDataModule's CLI default
+            scratch_directory: Path | None = None,
         ):
-        # "write" callback at the end of prediction epoch
-        super().__init__(write_interval="epoch")
+        # "write" callback at the end of prediction epoch (or per batch, low-memory)
+        super().__init__(write_interval="batch" if low_memory else "epoch")
         self.output_directory = Path(output_directory)
+        self.low_memory = bool(low_memory)
+        if low_memory:
+            if scratch_directory is None:
+                raise ValueError("`low_memory` needs a `scratch_directory` for predictions.")
+            self.parts_directory = Path(scratch_directory) / "predictions"
+            self._buffer, self._buffered, self._n_parts = [], 0, 0
 
         # setup debugging
         self.debug = debug
@@ -171,26 +188,44 @@ class ISTSegmentationWriter(BasePredictionWriter):
         
         # Per-gene thresholding (iterative to reduce memory usage)
         logger.info(f"Finding per-gene similarity thresholds, using {segmentation.shape[0]/1e6:.1f}M transcripts...")
-        
-        segmentation_group = (
-            segmentation
-            .filter(pl.col('segger_cell_id').is_not_null())
-            .group_by(tx_fields.feature)
+        assigned = segmentation.filter(pl.col('segger_cell_id').is_not_null())
+        thresholds = cls.feature_thresholds(
+            ((f[0], g["segger_similarity"]) for f, g in assigned.group_by(tx_fields.feature)), logger,
         )
+        del assigned
+
+        # Join
+        logger.debug("Joining thresholds with segmentation...")
+        segmentation = (
+            segmentation
+            .join(thresholds, on=tx_fields.feature, how='left')
+            .drop(tx_fields.feature)
+        )
+
+        logger.debug("Segmentation complete.")
+        return segmentation
+
+    @staticmethod
+    def feature_thresholds(
+        groups: Iterable[tuple[Any, pl.Series]], logger: logging.Logger,
+    ) -> pl.DataFrame:
+        """Per-gene similarity thresholds from `(feature, segger_similarity)`
+        pairs, one per gene, over its assigned transcripts; genes that fail
+        to converge get the median threshold of the others. Only one gene's
+        similarities need be in memory at a time."""
+        tx_fields = TrainingTranscriptFields()
 
         n = 10_000_000
         thresholds = []
         failed_to_converge = []
-        n_groups = segmentation_group.len().height
 
-        for i, (feature, group) in enumerate(segmentation_group):
+        for i, (feature, arr) in enumerate(groups):
 
             # log step
             if (i + 1) % 50 == 0:
-                logger.debug(f"Processing feature {i+1}/{n_groups} (feature {feature[0]} | transcripts {group.shape[0]/1e3:.1f}K)...")
+                logger.debug(f"Processing feature {i+1} (feature {feature} | transcripts {arr.shape[0]/1e3:.1f}K)...")
 
             # sample if too many
-            arr = group["segger_similarity"]
             if arr.shape[0] > n:
                 arr = arr.sample(n=n, seed=0)
             arr = arr.to_numpy()
@@ -201,12 +236,12 @@ class ISTSegmentationWriter(BasePredictionWriter):
                 tli = threshold_li_custom(arr, max_iter=250)
                 threshold = min(tye, tli)
             except StopIteration:
-                logger.debug(f"Failed to converge {feature[0]}. Will use 50% quantile of segger similarities of other genes as cutoff.")
-                failed_to_converge.append(feature[0])
+                logger.debug(f"Failed to converge {feature}. Will use 50% quantile of segger similarities of other genes as cutoff.")
+                failed_to_converge.append(feature)
                 continue
 
             # append threshold
-            thresholds.append({tx_fields.feature: feature[0], "similarity_threshold": threshold.item(), "converged": True})
+            thresholds.append({tx_fields.feature: feature, "similarity_threshold": threshold.item(), "converged": True})
             
             # cleanup
             del arr
@@ -219,18 +254,122 @@ class ISTSegmentationWriter(BasePredictionWriter):
         for feature in failed_to_converge:
             thresholds.append({tx_fields.feature: feature, "similarity_threshold": global_threshold, "converged": False})
         logger.debug(f"Global Threshold: {global_threshold} | Used this to backfill {len(failed_to_converge)} features.")
+        return pl.DataFrame(thresholds)
 
-        # Join
-        logger.debug("Joining thresholds with segmentation...")
-        thresholds = pl.DataFrame(thresholds)
-        segmentation = (
-            segmentation
-            .join(thresholds, on=tx_fields.feature, how='left')
-            .drop(tx_fields.feature)
+    @classmethod
+    def thresholds_from_parts(
+        cls, assigned: pl.LazyFrame, batch_rows: int = THRESHOLD_BATCH_ROWS,
+    ) -> pl.DataFrame:
+        """`feature_thresholds` of the (lazy) assigned predictions, collected a
+        batch of genes (~`batch_rows` transcripts) at a time; a gene with more
+        transcripts than that is a batch of its own."""
+        tx_fields = TrainingTranscriptFields()
+        gene, sim = tx_fields.feature, "segger_similarity"
+        assigned = assigned.select(pl.col(gene).cast(pl.UInt16), sim)
+        counts = (
+            assigned.group_by(gene).len().collect(engine="streaming")
+            .sort(gene)
+            .with_columns(batch=(pl.col("len").cum_sum() - pl.col("len")) // batch_rows)
         )
 
-        logger.debug("Segmentation complete.")
-        return segmentation
+        def groups():
+            for (_,), batch_counts in counts.group_by("batch", maintain_order=True):
+                # stable sort: each gene's rows keep their order, so sampling matches the in-memory path
+                batch = (
+                    assigned.filter(pl.col(gene).is_in(batch_counts[gene].implode()))
+                    .collect(engine="streaming")
+                    .sort(gene, maintain_order=True)[sim]
+                )
+                offset = 0
+                for g, n in batch_counts.select(gene, "len").iter_rows():
+                    yield g, batch.slice(offset, n)
+                    offset += n
+
+        return cls.feature_thresholds(groups(), logger)
+
+    # Low-memory path: predictions go to disk batch by batch
+    def write_on_batch_end(
+        self,
+        trainer: Trainer,
+        pl_module: LightningModule,
+        prediction: Any,
+        batch_indices: Sequence[int] | None,
+        batch: HeteroData,
+        batch_idx: int,
+        dataloader_idx: int = 0,
+    ):
+        tx_fields = TrainingTranscriptFields()
+        bd_fields = TrainingBoundaryFields()
+        src, seg, sim, gene = prediction
+        pos = batch['tx']['pos'][batch['tx']['predict_mask']].cpu()
+        self._buffer.append(pl.DataFrame({
+            tx_fields.row_index: src.numpy(),
+            bd_fields.cell_encoding: seg.numpy().astype(np.int64),
+            "segger_similarity": sim.numpy(),
+            tx_fields.feature: gene.numpy().astype(np.int64),
+            tx_fields.x: pos[:, 0].numpy(),
+            tx_fields.y: pos[:, 1].numpy(),
+        }))
+        self._buffered += len(src)
+        if self._buffered >= self.FLUSH_ROWS:
+            self._flush()
+
+    def _flush(self):
+        if not self._buffer:
+            return
+        self.parts_directory.mkdir(parents=True, exist_ok=True)
+        pl.concat(self._buffer).write_parquet(self.parts_directory / f"part_{self._n_parts:06d}.parquet")
+        self._buffer, self._buffered = [], 0
+        self._n_parts += 1
+
+    def on_predict_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        if self.low_memory and self.parts_directory.exists():
+            import shutil
+            shutil.rmtree(self.parts_directory)
+
+    def on_predict_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        if not self.low_memory:
+            return super().on_predict_epoch_end(trainer, pl_module)
+        self._flush()
+        tx_fields = TrainingTranscriptFields()
+        bd_fields = TrainingBoundaryFields()
+        dm = trainer.datamodule
+        parts = pl.scan_parquet(self.parts_directory / "*.parquet")
+
+        logger.info("Finding per-gene similarity thresholds...")
+        thresholds = self.thresholds_from_parts(
+            parts.filter(pl.col(bd_fields.cell_encoding) >= 0),
+        ).with_columns(pl.col(tx_fields.feature).cast(pl.Int64))
+
+        # same columns as the in-memory path, streamed to the output file
+        cells = pl.from_pandas(dm.ad.obs[[bd_fields.id, bd_fields.cell_encoding]]).select(
+            pl.col(bd_fields.cell_encoding).cast(pl.Int64),
+            pl.col(bd_fields.id).alias("segger_cell_id"),
+        )
+        genes = pl.DataFrame({
+            tx_fields.feature: np.arange(dm.ad.n_vars, dtype=np.int64),
+            "_name": dm.ad.var.index.to_numpy().astype(str),
+        })
+        logger.info(f"Writing results to {self.output_directory}...")
+        (
+            parts
+            .join(cells.lazy(), on=bd_fields.cell_encoding, how="left")
+            .join(thresholds.lazy(), on=tx_fields.feature, how="left")
+            .join(genes.lazy(), on=tx_fields.feature, how="left")
+            .with_columns(
+                (
+                    pl.col("segger_cell_id").is_not_null()
+                    & pl.col("converged")
+                    & (pl.col("segger_similarity") >= pl.col("similarity_threshold"))
+                ).alias("filtered")
+            )
+            .select(
+                tx_fields.row_index, "segger_similarity", "segger_cell_id",
+                "similarity_threshold", "converged", tx_fields.x, tx_fields.y,
+                pl.col("_name").alias(tx_fields.feature), "filtered",
+            )
+            .sink_parquet(self.output_directory / 'segger_segmentation.parquet')
+        )
 
     
     # Debugging callbacks
@@ -243,6 +382,8 @@ class ISTSegmentationWriter(BasePredictionWriter):
         batch_idx: int,
         dataloader_idx: int = 0,
     ) -> None:
+        # BasePredictionWriter calls write_on_batch_end from here (low-memory)
+        super().on_predict_batch_end(trainer, pl_module, outputs, batch, batch_idx, dataloader_idx)
         mask = batch['tx']['predict_mask']
         self.n_tx_predicted += mask.sum().item()
         if not self.debug:
