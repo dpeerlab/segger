@@ -1,5 +1,4 @@
 from typing import Literal
-import logging
 
 import cupy as cp
 import cuspa
@@ -9,10 +8,6 @@ import shapely
 import torch
 
 PolygonArg = cuspa.Polygons | gpd.GeoSeries
-
-logger = logging.getLogger(__name__)
-
-_POINTS_CHUNK = 100_000_000
 
 
 def points_to_cupy(points: torch.Tensor) -> cp.ndarray:
@@ -94,52 +89,3 @@ def assign_points_to_polygons(
                 f"polygon; expected full coverage."
             )
     return labels
-
-def points_in_polygons(
-    points: torch.Tensor,
-    polygons: PolygonArg,
-    predicate: Literal['contains', 'intersects'] = 'intersects',
-) -> torch.Tensor:
-    """Finds which points fall inside which polygons using a given predicate.
-
-    Points in multiple (overlapping) polygons yield one row per match.
-
-    Parameters
-    ----------
-    points : torch.Tensor
-        Point coordinates, shape (N, 2).
-    polygons : PolygonArg
-        A collection of polygons to search within.
-    predicate : Literal['contains', 'intersects'], optional
-        The spatial relationship to test for. Defaults to 'intersects'.
-        - contains: Finds points strictly inside a polygon, excluding its
-        boundary.
-        - intersects: Finds points inside a polygon or on its boundary.
-
-    Returns
-    -------
-    torch.Tensor
-        Two columns. First contains point indices, second contains the corresponding polygon indices.
-    """
-    if predicate not in ['contains', 'intersects']:
-        raise TypeError(
-            f"Unsupported predicate '{predicate}'. Supported predicates are "
-            f"'contains' and 'intersects'."
-        )
-    logger.debug(
-        f"points_in_polygons: {len(points)} points, {len(polygons)} polygons, "
-        f"predicate='{predicate}'"
-    )
-    points = points_to_cupy(points)
-    polygons = polygons_to_cuspa(polygons)
-
-    # cuspa supports only int32 joins. chunk in case there are more points
-    chunks = []
-    for start in range(0, max(len(points), 1), _POINTS_CHUNK):
-        pairs = cuspa.tl.overlap_pairs(
-            points[start:start + _POINTS_CHUNK], polygons, predicate=predicate)
-        pairs[:, 0] += start
-        chunks.append(pairs)
-    pairs = chunks[0] if len(chunks) == 1 else cp.concatenate(chunks)
-    del chunks
-    return torch.as_tensor(pairs, device="cuda").T
