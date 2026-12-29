@@ -1,7 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
+from scipy.spatial import KDTree
 from torch_geometric.data import HeteroData
 from torch.utils.data import Dataset
 import geopandas as gpd
 import logging
+import os
 import torch
 
 from .utils.neighbors import kdtree_neighbors, tile_prediction_edges
@@ -108,12 +111,46 @@ class TileFitDataset(Dataset):
             dtype=torch.float32,
         )
 
-        # Edges are unknown until built: bound them by k tx-tx edges per
-        # transcript plus its one reference edge, for batching.
-        self.edge_bounds = (store.sizes('tx') * (max_k + 1)).tolist()
+        # Exact edges per tile, for batching: one kNN pass over the tiles, in
+        # parallel. Torch's own threads only slow down arrays this small.
+        n_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            with ThreadPoolExecutor(os.process_cpu_count()) as pool:
+                self.edge_sizes = list(pool.map(self._count_edges, range(len(self))))
+        finally:
+            torch.set_num_threads(n_threads)
 
     def __len__(self) -> int:
         return self.store.n_tiles
+
+    def _halo_pos(self, idx: int) -> torch.Tensor:
+        """Positions of the transcripts of other tiles within `max_dist` of tile `idx`."""
+        # sorted: the order decides which of two equidistant neighbors is kept
+        others = [t for t in query_ptr(self.halo_neighbors, idx).sort().values.tolist() if t != idx]
+        if not others:
+            return torch.empty(0, 2)
+        _, halo = self.store.read('tx', others, columns=['pos'])
+        return halo['pos'][_in_box(halo['pos'], self.halo[idx, :2], self.halo[idx, 2:])]
+
+    def _count_edges(self, idx: int) -> int:
+        """Number of edges `__getitem__` builds for tile `idx`, without building them.
+
+        At least 1, as the sampler rejects empty items.
+        """
+        _, tx = self.store.read('tx', [idx], columns=['pos', 'bd_idx'])
+        n = len(tx['pos'])
+        if n == 0:
+            return 1
+        # same tree and query as `kdtree_neighbors`, so ties resolve the same;
+        # neighbors past `n` are in the halo, or missing
+        points = torch.cat([tx['pos'], self._halo_pos(idx)]).numpy()
+        _, neighbors = KDTree(points, leafsize=100).query(
+            points[:n], k=self.max_k, distance_upper_bound=self.max_dist,
+        )
+        start, end = self.store.span('bd', idx)
+        belongs = (tx['bd_idx'] >= start) & (tx['bd_idx'] < end)
+        return max(1, int((neighbors < n).sum()) + int(belongs.sum()))
 
     def __getitem__(self, idx: int) -> HeteroData:
         """Subgraph of tile `idx`."""
@@ -124,16 +161,9 @@ class TileFitDataset(Dataset):
             pos = cols[nt]['pos']
             cols[nt]['mask'] = ((pos > lo) & (pos < hi)).all(dim=1)
 
-        others = [t for t in query_ptr(self.halo_neighbors, idx).sort().values.tolist() if t != idx]
-        if others:
-            _, halo = self.store.read('tx', others, columns=['pos'])
-            halo_pos = halo['pos'][_in_box(halo['pos'], self.halo[idx, :2], self.halo[idx, 2:])]
-        else:
-            halo_pos = cols['tx']['pos'][:0]
-
         # single-threaded kNN: dataloader workers already run in parallel
         tx_edges, belongs = _tile_edges(
-            cols['tx'], halo_pos, ids['bd'], self.max_k, self.max_dist, workers=1,
+            cols['tx'], self._halo_pos(idx), ids['bd'], self.max_k, self.max_dist, workers=1,
         )
         return _tile_graph(cols, {
             ('tx', 'neighbors', 'tx'): tx_edges,

@@ -466,7 +466,7 @@ class ISTDataModule(LightningDataModule):
         """TODO: Description
         """
         sampler = PartitionSampler(
-            self.fit_dataset.edge_bounds,
+            self.fit_dataset.edge_sizes,
             max_num=self.edges_per_batch,
             subset=self.train_indices.clone(),
             shuffle=True,
@@ -481,7 +481,7 @@ class ISTDataModule(LightningDataModule):
         """TODO: Description
         """
         sampler = PartitionSampler(
-            self.fit_dataset.edge_bounds,
+            self.fit_dataset.edge_sizes,
             max_num=self.edges_per_batch,
             subset=self.val_indices.clone(),
             shuffle=False,
