@@ -26,7 +26,7 @@ class TileStore:
     def __init__(self, nodes: dict[str, dict[str, torch.Tensor]], tiling: Tiling):
         self.nodes = nodes
         self.n_tiles = len(tiling.tiles)
-        self.ptr, self.perm, self._ptr = {}, {}, {}
+        self.ptr, self.perm = {}, {}
         for nt in ('bd', 'tx'):
             cols = nodes[nt]
             ptr, perm = index_to_ptr(tiling.label(cols['pos']), n_buckets=self.n_tiles)
@@ -34,13 +34,12 @@ class TileStore:
             for name in cols:
                 cols[name] = cols[name][perm]
             self.ptr[nt], self.perm[nt] = ptr, perm
-            self._ptr[nt] = ptr.tolist()
 
         # bd_idx pointed at the old bd order
         new_pos = torch.empty_like(self.perm['bd'])
         new_pos[self.perm['bd']] = torch.arange(len(new_pos))
         bd_idx = nodes['tx']['bd_idx']
-        nodes['tx']['bd_idx'] = torch.where(
+        self.nodes['tx']['bd_idx'] = torch.where(
             bd_idx >= 0, new_pos[bd_idx.long().clamp(min=0)], -1
         ).to(bd_idx.dtype)
 
@@ -50,7 +49,8 @@ class TileStore:
 
     def span(self, nt: str, tile: int) -> tuple[int, int]:
         """Row range `[start, end)` of `tile`."""
-        return self._ptr[nt][tile], self._ptr[nt][tile + 1]
+        start, end = self.ptr[nt][tile:tile + 2].tolist()
+        return start, end
 
     def read(
         self,
