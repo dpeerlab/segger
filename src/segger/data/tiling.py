@@ -190,24 +190,6 @@ class Tiling(ABC):
         """
         return self._query_tiles(geometry, inclusive=True)
 
-    def mask(self, geometry: torch.Tensor, margin: float) -> torch.Tensor:
-        """Marks points that fall inside the tiles after shrinking by `margin`.
-
-        Parameters
-        ----------
-        geometry : torch.Tensor
-            Point coordinates, shape (N, 2).
-        margin : float
-            The non-negative distance to shrink the tiles inward.
-
-        Returns
-        -------
-        torch.Tensor
-            A 1D boolean tensor, True where the point is inside a shrunk tile.
-        """
-        labels = self._query_tiles(geometry, inclusive=False, margin=margin)
-        return labels != -1
-
 class QuadTreeTiling(Tiling):
     """A tiling system based on a quadtree decomposition of input points.
 
